@@ -6,6 +6,17 @@ marca, modelo e ano em menus em cascata alimentados direto pela FIPE, e o
 site mostra: valor FIPE, mínimo/médio/mediano/máximo de mercado, gap % vs.
 FIPE, e a lista de anúncios individuais com link.
 
+## Abas do app
+
+- **Cotação de compra**: FIPE, mediana de mercado (referência, ignora extremos), máximo, mínimo,
+  quantidade de anúncios, preço de venda recomendado (mediana menos 2%, ajustável em
+  `DESCONTO_COMPETITIVO` no `consultar_veiculo.py`) e insights. Campo opcional com o valor pedido
+  pelo vendedor para calcular a margem.
+- **Estoque atual**: sobe a planilha de estoque (CSV/XLSX do Google Sheets, ou link CSV em
+  `ESTOQUE_CSV_URL` nos Secrets) e compara o preço anunciado de cada carro com a mediana de mercado
+  (alinhado = dentro de ±5%). Cada modelo/ano analisado consome crédito do Apify; o resultado fica em
+  cache por 6 horas.
+
 ## Actors do Apify usados
 
 - **Webmotors**: `ribtools/webmotors-scraper`

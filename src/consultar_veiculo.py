@@ -40,6 +40,31 @@ class ResultadoConsulta:
     preco_maximo: float | None
     gap_medio_percentual: float | None  # (preço médio de mercado - FIPE) / FIPE * 100
     anuncios: list[AnuncioNormalizado]
+    # --- Precificador: a MEDIANA é a referência (ignora extremos) ---
+    gap_mediano_percentual: float | None = None  # (mediana - FIPE) / FIPE * 100
+    preco_p25: float | None = None  # 25% dos anúncios custam até este valor (faixa competitiva)
+    preco_recomendado: float | None = None  # mediana menos FATOR_COMPETITIVO
+    quantidade_modelo_todos_anos: int = 0  # anúncios do mesmo modelo, em qualquer ano
+    anos_modelo: dict[int, int] | None = None  # {ano: quantidade de anúncios}
+
+
+# Preço recomendado = mediana de mercado * (1 - 2%). Ajuste aqui se a Benet
+# quiser ser mais agressiva (ex.: 0.04) ou mais conservadora (ex.: 0.0).
+DESCONTO_COMPETITIVO = 0.02
+
+
+def preco_recomendado_de(mediana: float | None) -> float | None:
+    """Arredonda para a centena mais próxima, como se faz em preço de anúncio."""
+    if mediana is None:
+        return None
+    return round(mediana * (1 - DESCONTO_COMPETITIVO) / 100) * 100
+
+
+def quartil(precos: list[float], p: float) -> float | None:
+    if not precos:
+        return None
+    ordenados = sorted(precos)
+    return ordenados[min(len(ordenados) - 1, int(round(p * (len(ordenados) - 1))))]
 
 
 def consultar_veiculo(
@@ -74,9 +99,13 @@ def consultar_veiculo(
         ano_de=ano, ano_ate=ano,
     )
 
-    anuncios = normalizar_webmotors(brutos_wm) + normalizar_olx(brutos_olx)
-    # Filtra só o ano pedido e preços válidos
-    anuncios = [a for a in anuncios if a.ano_modelo == ano and a.preco > 0]
+    todos = [a for a in normalizar_webmotors(brutos_wm) + normalizar_olx(brutos_olx) if a.preco > 0]
+    # Insight de oferta: quantos anúncios do modelo existem em cada ano
+    anos_modelo: dict[int, int] = {}
+    for a in todos:
+        anos_modelo[a.ano_modelo] = anos_modelo.get(a.ano_modelo, 0) + 1
+    # Filtra só o ano pedido
+    anuncios = [a for a in todos if a.ano_modelo == ano]
 
     # Cruza com a FIPE (usa o mesmo valor já consultado acima como única
     # entrada da "tabela local", já que aqui é uma consulta pontual de um
@@ -99,6 +128,11 @@ def consultar_veiculo(
         else None
     )
 
+    mediana = statistics.median(precos) if precos else None
+    gap_mediano = (
+        round((mediana - valor_fipe) / valor_fipe * 100, 2) if (mediana is not None and valor_fipe) else None
+    )
+
     return ResultadoConsulta(
         marca=marca,
         modelo=modelo,
@@ -107,10 +141,15 @@ def consultar_veiculo(
         quantidade_anuncios=len(precos),
         preco_minimo=min(precos) if precos else None,
         preco_medio=preco_medio,
-        preco_mediano=statistics.median(precos) if precos else None,
+        preco_mediano=mediana,
         preco_maximo=max(precos) if precos else None,
         gap_medio_percentual=gap_medio,
         anuncios=anuncios,
+        gap_mediano_percentual=gap_mediano,
+        preco_p25=quartil(precos, 0.25),
+        preco_recomendado=preco_recomendado_de(mediana),
+        quantidade_modelo_todos_anos=len(todos),
+        anos_modelo=dict(sorted(anos_modelo.items(), reverse=True)),
     )
 
 
@@ -126,8 +165,9 @@ def imprimir_resultado(r: ResultadoConsulta) -> None:
     if r.quantidade_anuncios:
         print(f"  Preço mínimo:  R$ {r.preco_minimo:,.2f}")
         print(f"  Preço médio:   R$ {r.preco_medio:,.2f}")
-        print(f"  Preço mediano: R$ {r.preco_mediano:,.2f}")
+        print(f"  Preço mediano: R$ {r.preco_mediano:,.2f}  (referência)")
         print(f"  Preço máximo:  R$ {r.preco_maximo:,.2f}")
+        print(f"  Preço recomendado de venda: R$ {r.preco_recomendado:,.2f}")
         if r.gap_medio_percentual is not None:
             sinal = "acima" if r.gap_medio_percentual > 0 else "abaixo"
             print(f"  Mercado está {abs(r.gap_medio_percentual)}% {sinal} da FIPE, em média")

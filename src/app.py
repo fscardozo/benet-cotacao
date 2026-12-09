@@ -1,8 +1,13 @@
 """
 app.py
-Site (Streamlit) para consultar FIPE + valor de mercado de um veículo.
-Marca/modelo/ano são escolhidos em menus em cascata alimentados direto pela
-FIPE (evita erro de digitação e ambiguidade de nome).
+Precificador da Benet (Streamlit), com duas abas:
+
+1. Cotação de compra: escolhe marca/modelo/ano e vê FIPE, mediana de mercado,
+   máximo, mínimo, quantidade de anúncios, preço de venda recomendado e insights.
+2. Estoque atual: sobe a planilha de estoque e compara o preço anunciado de
+   cada carro com a mediana de mercado.
+
+A referência de mercado é a MEDIANA (ignora anúncios extremos), não a média.
 
 Rodar localmente:
     streamlit run src/app.py
@@ -14,17 +19,31 @@ import pandas as pd
 import streamlit as st
 
 from consultar_veiculo import consultar_veiculo
+from estoque import classificar, ler_estoque
 from fipe_client import FipeClient
 
-st.set_page_config(page_title="Cotação FIPE + Mercado - Benet", page_icon="🚗", layout="centered")
+st.set_page_config(page_title="Precificador - Benet", page_icon="🚗", layout="wide")
 
-st.title("🚗 Cotação FIPE + Mercado")
-st.caption("Escolha marca, modelo e ano para ver o valor FIPE e o preço praticado no mercado (Webmotors/OLX).")
+st.title("🚗 Precificador Benet")
+st.caption("FIPE + preço praticado no mercado (Webmotors/OLX). Referência de mercado: mediana dos anúncios.")
+
+
+def brl(v: float | None, casas: int = 0) -> str:
+    if v is None or pd.isna(v):
+        return "–"
+    s = f"{v:,.{casas}f}"
+    return "R$ " + s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def pct(v: float | None) -> str:
+    if v is None or pd.isna(v):
+        return "–"
+    return f"{v:+.1f}%".replace(".", ",")
 
 
 # ------------------------------------------------------------------
-# Funções com cache: a tabela FIPE muda no máximo uma vez por mês, então
-# cacheamos por 1 dia pra não bater a API pública a cada clique do usuário.
+# Caches: a FIPE muda uma vez por mês; o mercado guardamos por 6 horas
+# para não gastar crédito do Apify a cada clique.
 # ------------------------------------------------------------------
 @st.cache_data(ttl=86400)
 def carregar_marcas() -> list[dict]:
@@ -41,105 +60,225 @@ def carregar_anos(codigo_marca: str, codigo_modelo: str) -> list[dict]:
     return FipeClient(use_cache=False).listar_anos(codigo_marca, codigo_modelo)
 
 
-try:
-    marcas = carregar_marcas()
-except Exception as e:
-    st.error(f"Não consegui carregar a lista de marcas da FIPE. Detalhe técnico: {e}")
-    st.stop()
-
-nomes_marcas = [m["name"] for m in marcas]
-
-col1, col2 = st.columns(2)
-with col1:
-    nome_marca = st.selectbox("Marca", nomes_marcas, index=None, placeholder="Escolha a marca")
-with col2:
-    estado = st.selectbox(
-        "Estado (UF) para buscar anúncios",
-        ["sp", "sc", "rj", "mg", "pr", "rs", "ba", "go", "pe", "ce", "df"],
-        index=0,
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def consultar_cacheado(marca: str, modelo: str, ano: int, estado: str, cm=None, cmo=None, ca=None):
+    return consultar_veiculo(
+        marca=marca, modelo=modelo, ano=ano, estado=estado,
+        codigo_marca=cm, codigo_modelo=cmo, codigo_ano=ca,
     )
 
-nome_modelo = None
-nome_ano = None
-codigo_marca = codigo_modelo = codigo_ano = None
 
-if nome_marca:
-    codigo_marca = next(m["code"] for m in marcas if m["name"] == nome_marca)
-    modelos = carregar_modelos(codigo_marca)
-    nomes_modelos = [m["name"] for m in modelos]
-    nome_modelo = st.selectbox("Modelo / versão", nomes_modelos, index=None, placeholder="Escolha o modelo")
+aba_compra, aba_estoque = st.tabs(["Cotação de compra", "Estoque atual"])
 
-if nome_modelo:
-    codigo_modelo = next(m["code"] for m in modelos if m["name"] == nome_modelo)
-    anos = carregar_anos(codigo_marca, codigo_modelo)
-    nomes_anos = [a["name"] for a in anos]
-    nome_ano = st.selectbox("Ano", nomes_anos, index=None, placeholder="Escolha o ano")
+# ==================================================================
+# ABA 1 - COTAÇÃO DE COMPRA
+# ==================================================================
+def render_compra() -> None:
+    try:
+        marcas = carregar_marcas()
+    except Exception as e:
+        st.error(f"Não consegui carregar a lista de marcas da FIPE. Detalhe técnico: {e}")
+        return
 
-if nome_ano:
-    codigo_ano = next(a["code"] for a in anos if a["name"] == nome_ano)
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        nome_marca = st.selectbox("Marca", [m["name"] for m in marcas], index=None, placeholder="Escolha a marca")
+    with c2:
+        estado = st.selectbox("UF dos anúncios", ["sp", "sc", "rj", "mg", "pr", "rs", "ba", "go", "pe", "ce", "df"], index=0)
 
-enviar = st.button("Consultar", use_container_width=True, disabled=not (nome_marca and nome_modelo and nome_ano))
+    nome_modelo = nome_ano = None
+    codigo_marca = codigo_modelo = codigo_ano = None
 
-if enviar:
-    ano_numerico = int(codigo_ano.split("-")[0])
+    if nome_marca:
+        codigo_marca = next(m["code"] for m in marcas if m["name"] == nome_marca)
+        modelos = carregar_modelos(codigo_marca)
+        nome_modelo = st.selectbox("Modelo / versão", [m["name"] for m in modelos], index=None, placeholder="Escolha o modelo")
+    if nome_modelo:
+        codigo_modelo = next(m["code"] for m in modelos if m["name"] == nome_modelo)
+        anos = carregar_anos(codigo_marca, codigo_modelo)
+        nome_ano = st.selectbox("Ano", [a["name"] for a in anos], index=None, placeholder="Escolha o ano")
+    if nome_ano:
+        codigo_ano = next(a["code"] for a in anos if a["name"] == nome_ano)
 
-    with st.spinner("Consultando FIPE e anúncios de mercado..."):
-        try:
-            resultado = consultar_veiculo(
-                marca=nome_marca,
-                modelo=nome_modelo,
-                ano=ano_numerico,
-                estado=estado,
-                codigo_marca=codigo_marca,
-                codigo_modelo=codigo_modelo,
-                codigo_ano=codigo_ano,
-            )
-        except Exception as e:
-            st.error(
-                "Não consegui completar a consulta. Confira se o APIFY_TOKEN e os "
-                "actors (APIFY_ACTOR_WEBMOTORS / APIFY_ACTOR_OLX) estão "
-                f"configurados corretamente.\n\nDetalhe técnico: {e}"
-            )
-            st.stop()
+    pedido_txt = st.text_input("Valor pedido pelo vendedor (opcional)", placeholder="Ex.: 62.000")
 
-    st.subheader(f"{resultado.marca} {resultado.modelo} {resultado.ano}")
-
-    col_fipe, col_qtd = st.columns(2)
-    with col_fipe:
-        if resultado.valor_fipe is not None:
-            st.metric("Valor FIPE", f"R$ {resultado.valor_fipe:,.2f}")
-        else:
-            st.warning("Valor FIPE não encontrado.")
-    with col_qtd:
-        st.metric("Anúncios encontrados", resultado.quantidade_anuncios)
-
-    if resultado.quantidade_anuncios:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Mínimo", f"R$ {resultado.preco_minimo:,.0f}")
-        c2.metric("Médio", f"R$ {resultado.preco_medio:,.0f}")
-        c3.metric("Mediano", f"R$ {resultado.preco_mediano:,.0f}")
-        c4.metric("Máximo", f"R$ {resultado.preco_maximo:,.0f}")
-
-        if resultado.gap_medio_percentual is not None:
-            sinal = "acima" if resultado.gap_medio_percentual > 0 else "abaixo"
-            st.info(
-                f"O mercado está, em média, **{abs(resultado.gap_medio_percentual)}% {sinal}** "
-                f"do valor FIPE."
-            )
-
-        st.subheader("Anúncios encontrados")
-        df = pd.DataFrame(
-            [
-                {
-                    "Portal": a.portal,
-                    "Preço": a.preco,
-                    "KM": a.km,
-                    "Gap vs. FIPE (%)": a.gap_percentual,
-                    "Link": a.url,
-                }
-                for a in sorted(resultado.anuncios, key=lambda x: x.preco)
-            ]
+    if st.button("Consultar", use_container_width=True, disabled=not (nome_marca and nome_modelo and nome_ano)):
+        st.session_state["compra"] = dict(
+            marca=nome_marca, modelo=nome_modelo, ano=int(codigo_ano.split("-")[0]),
+            estado=estado, cm=codigo_marca, cmo=codigo_modelo, ca=codigo_ano,
         )
-        st.dataframe(df, use_container_width=True, hide_index=True)
+
+    q = st.session_state.get("compra")
+    if q:
+        with st.spinner("Consultando FIPE e anúncios de mercado..."):
+            try:
+                r = consultar_cacheado(q["marca"], q["modelo"], q["ano"], q["estado"], q["cm"], q["cmo"], q["ca"])
+            except Exception as e:
+                st.error(
+                    "Não consegui completar a consulta. Confira se o APIFY_TOKEN e os actors "
+                    f"(APIFY_ACTOR_WEBMOTORS / APIFY_ACTOR_OLX) estão configurados.\n\nDetalhe técnico: {e}"
+                )
+                return
+
+        st.subheader(f"{r.marca} {r.modelo} {r.ano}")
+        if r.valor_fipe is None:
+            st.warning("Valor FIPE não encontrado.")
+
+        if not r.quantidade_anuncios:
+            st.warning("Nenhum anúncio comparável encontrado no mercado para esse ano/modelo.")
+        else:
+            k = st.columns(6)
+            k[0].metric("Tabela FIPE", brl(r.valor_fipe))
+            k[1].metric("Mediana dos anúncios", brl(r.preco_mediano), pct(r.gap_mediano_percentual) + " vs FIPE" if r.gap_mediano_percentual is not None else None, delta_color="off")
+            k[2].metric("Máximo", brl(r.preco_maximo))
+            k[3].metric("Mínimo", brl(r.preco_minimo))
+            k[4].metric("Anúncios", r.quantidade_anuncios)
+            k[5].metric("Preço de venda recomendado", brl(r.preco_recomendado), "2% abaixo da mediana", delta_color="off")
+
+            st.markdown("#### Insights")
+            ins = [
+                f"Há **{r.quantidade_anuncios}** anúncios de {r.modelo} {r.ano} e **{r.quantidade_modelo_todos_anos}** "
+                f"do mesmo modelo em todos os anos encontrados."
+            ]
+            if r.gap_mediano_percentual is not None:
+                sinal = "acima" if r.gap_mediano_percentual >= 0 else "abaixo"
+                ins.append(f"O mercado pede, em mediana, **{abs(r.gap_mediano_percentual):.1f}% {sinal}** da FIPE.".replace(".", ","))
+            ins.append(
+                f"Faixa competitiva (25% mais baratos): até **{brl(r.preco_p25)}**. "
+                f"Acima de {brl(r.preco_maximo)} o carro seria o mais caro da lista."
+            )
+            ins.append(
+                "Oferta baixa: pouca concorrência, dá para segurar o preço perto da mediana."
+                if r.quantidade_anuncios < 10
+                else "Oferta alta: muita concorrência, preço agressivo ajuda a girar mais rápido."
+            )
+            digitos = "".join(ch for ch in pedido_txt if ch.isdigit())
+            if digitos:
+                pedido = float(digitos)
+                margem = r.preco_recomendado - pedido
+                ins.append(
+                    f"Pelo valor pedido de **{brl(pedido)}**, a margem bruta até o preço recomendado seria de "
+                    f"**{brl(margem)}** ({pct(margem / pedido * 100)})."
+                    + (f" Em relação à FIPE, o pedido está {pct((pedido - r.valor_fipe) / r.valor_fipe * 100)}." if r.valor_fipe else "")
+                )
+            for t in ins:
+                st.markdown(f"- {t}")
+
+            if r.anos_modelo:
+                st.markdown("#### Anúncios do modelo por ano")
+                st.bar_chart(pd.Series(r.anos_modelo, name="Anúncios"))
+
+            st.markdown("#### Anúncios encontrados")
+            df = pd.DataFrame(
+                [
+                    {"Portal": a.portal, "Preço": a.preco, "KM": a.km, "Gap vs. FIPE (%)": a.gap_percentual, "Link": a.url}
+                    for a in sorted(r.anuncios, key=lambda x: x.preco)
+                ]
+            )
+            st.dataframe(df, use_container_width=True, hide_index=True, column_config={"Link": st.column_config.LinkColumn("Link")})
+
+
+
+with aba_compra:
+    render_compra()
+
+# ==================================================================
+# ABA 2 - ESTOQUE ATUAL
+# ==================================================================
+with aba_estoque:
+    st.markdown("Suba a planilha de estoque (Google Sheets: **Arquivo > Fazer download > CSV ou Excel**) ou configure um link.")
+    arquivo = st.file_uploader("Planilha de estoque", type=["csv", "xlsx"])
+    url_padrao = ""
+    try:
+        url_padrao = st.secrets.get("ESTOQUE_CSV_URL", "")
+    except Exception:
+        pass
+    url = st.text_input("…ou link do CSV publicado", value=url_padrao, help="Google Sheets > Arquivo > Compartilhar > Publicar na Web > CSV")
+
+    est = None
+    try:
+        if arquivo is not None:
+            est = ler_estoque(arquivo.getvalue(), arquivo.name)
+        elif url.strip():
+            est = ler_estoque(url.strip())
+    except Exception as e:
+        st.error(f"Não consegui ler a planilha: {e}")
+
+    if est is None:
+        st.info("Aguardando a planilha de estoque.")
     else:
-        st.warning("Nenhum anúncio comparável encontrado no mercado para esse ano/modelo.")
+        f1, f2, f3 = st.columns(3)
+        emp = f1.multiselect("Empresa", sorted(est["empresa"].unique()))
+        mar = f2.multiselect("Marca", sorted(est["marca"].unique()))
+        cat = f3.multiselect("Categoria Uber", sorted(c for c in est["categoria"].unique() if c))
+        vis = est.copy()
+        if emp:
+            vis = vis[vis["empresa"].isin(emp)]
+        if mar:
+            vis = vis[vis["marca"].isin(mar)]
+        if cat:
+            vis = vis[vis["categoria"].isin(cat)]
+
+        desconto = (vis["preco"] - vis["anuncio"]).dropna()
+        m = st.columns(4)
+        m[0].metric("Carros", len(vis))
+        m[1].metric("Valor anunciado (soma)", brl(vis["preco_ref"].sum()))
+        m[2].metric("Desconto médio preço → anúncio", brl(desconto.mean() if len(desconto) else None))
+        m[3].metric("Modelos distintos", vis.groupby(["marca", "carro_busca", "ano_modelo"]).ngroups)
+
+        # ---- Comparação com o mercado (consome crédito do Apify) ----
+        grupos = (
+            vis.dropna(subset=["ano_modelo"])
+            .groupby(["marca", "carro_busca", "ano_modelo"]).size().reset_index(name="qtd")
+        )
+        rotulos = [f"{g.marca} {g.carro_busca} {int(g.ano_modelo)} ({g.qtd}x)" for g in grupos.itertuples()]
+        st.markdown("#### Comparar com o mercado")
+        st.caption(
+            "Cada modelo/ano consulta a FIPE e os anúncios de mercado (usa crédito do Apify). "
+            "Os resultados ficam guardados por 6 horas. Escolha só o que quer analisar agora."
+        )
+        todos = st.checkbox(f"Selecionar todos os {len(rotulos)} modelos/anos filtrados")
+        escolhidos = st.multiselect("Modelos a comparar", rotulos, default=rotulos if todos else [], key=f"sel_{todos}_{len(rotulos)}")
+        uf = st.selectbox("UF dos anúncios", ["sp", "sc", "rj", "mg", "pr", "rs", "ba", "go", "pe", "ce", "df"], index=0, key="uf_estoque")
+
+        if st.button("Analisar estoque", use_container_width=True, disabled=not escolhidos):
+            ref: dict[tuple, dict] = {}
+            barra = st.progress(0.0, text="Consultando mercado...")
+            for i, rot in enumerate(escolhidos):
+                g = grupos.iloc[rotulos.index(rot)]
+                chave = (g.marca, g.carro_busca, int(g.ano_modelo))
+                try:
+                    r = consultar_cacheado(g.marca, g.carro_busca, int(g.ano_modelo), uf)
+                    ref[chave] = dict(fipe=r.valor_fipe, mediana=r.preco_mediano, reco=r.preco_recomendado, n=r.quantidade_anuncios)
+                except Exception as e:
+                    ref[chave] = dict(fipe=None, mediana=None, reco=None, n=0, erro=str(e))
+                barra.progress((i + 1) / len(escolhidos), text=f"{i + 1}/{len(escolhidos)}: {rot}")
+            barra.empty()
+            st.session_state["ref_estoque"] = ref
+
+        ref = st.session_state.get("ref_estoque", {})
+        linhas = []
+        for x in vis.itertuples():
+            d = ref.get((x.marca, x.carro_busca, int(x.ano_modelo) if pd.notna(x.ano_modelo) else None), {})
+            status, dif = classificar(x.preco_ref, d.get("mediana")) if d else ("Não analisado", None)
+            linhas.append(
+                {
+                    "Empresa": x.empresa, "Carro": f"{x.marca} {x.carro}", "Placa": x.placa, "Ano": f"{x.ano_fab or ''}/{x.ano_modelo or ''}",
+                    "KM": x.km, "Preço": x.preco, "Anúncio": x.anuncio, "Cat.": x.categoria,
+                    "FIPE": d.get("fipe"), "Mediana mercado": d.get("mediana"), "Anúncios": d.get("n"),
+                    "Dif. vs mediana (%)": None if dif is None else round(dif, 1),
+                    "Recomendado": d.get("reco"), "Status": status,
+                }
+            )
+        tabela = pd.DataFrame(linhas)
+        if ref:
+            a = tabela["Status"].value_counts()
+            s = st.columns(3)
+            s[0].metric("Acima do mercado", int(a.get("Acima do mercado", 0)), help="Anúncio > 5% acima da mediana")
+            s[1].metric("Alinhados", int(a.get("Alinhado", 0)))
+            s[2].metric("Abaixo do mercado", int(a.get("Abaixo do mercado", 0)), help="Anúncio > 5% abaixo da mediana: possível margem perdida")
+            tabela = tabela.sort_values("Dif. vs mediana (%)", ascending=False, na_position="last")
+        st.dataframe(
+            tabela, use_container_width=True, hide_index=True,
+            column_config={c: st.column_config.NumberColumn(c, format="R$ %d") for c in ["Preço", "Anúncio", "FIPE", "Mediana mercado", "Recomendado"]},
+        )
