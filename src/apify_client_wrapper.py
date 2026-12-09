@@ -107,7 +107,14 @@ class MarketplaceScraperClient:
         if not actor_id:
             raise ValueError("actor_id vazio. Configure APIFY_ACTOR_WEBMOTORS / APIFY_ACTOR_OLX.")
         run = self.client.actor(actor_id).call(run_input=run_input)
-        dataset_id = run["defaultDatasetId"]
+        if run is None:
+            raise RuntimeError(f"O actor {actor_id} não devolveu resultado (execução expirou ou foi cancelada).")
+        # Versões antigas do apify-client devolvem dict; as novas devolvem um
+        # objeto `Run` com o atributo default_dataset_id.
+        if isinstance(run, dict):
+            dataset_id = run["defaultDatasetId"]
+        else:
+            dataset_id = getattr(run, "default_dataset_id", None) or getattr(run, "defaultDatasetId")
         return list(self.client.dataset(dataset_id).iterate_items())
 
     def buscar_webmotors(
