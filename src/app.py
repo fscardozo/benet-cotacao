@@ -20,12 +20,13 @@ import streamlit as st
 
 from consultar_veiculo import consultar_veiculo
 from estoque import classificar, ler_estoque
+import estilo
 from fipe_client import FipeClient
 
 st.set_page_config(page_title="Precificador - Benet", page_icon="🚗", layout="wide")
 
-st.title("🚗 Precificador Benet")
-st.caption("FIPE + preço praticado no mercado (Webmotors/OLX). Referência de mercado: mediana dos anúncios.")
+estilo.aplicar()
+estilo.cabecalho("Precificador Benet Veículos", "Consulte o mercado antes de comprar e confira se o estoque está bem precificado. Referência: mediana dos anúncios.")
 
 
 def brl(v: float | None, casas: int = 0) -> str:
@@ -127,15 +128,15 @@ def render_compra() -> None:
         if not r.quantidade_anuncios:
             st.warning("Nenhum anúncio comparável encontrado no mercado para esse ano/modelo.")
         else:
-            k = st.columns(6)
-            k[0].metric("Tabela FIPE", brl(r.valor_fipe))
-            k[1].metric("Mediana dos anúncios", brl(r.preco_mediano), pct(r.gap_mediano_percentual) + " vs FIPE" if r.gap_mediano_percentual is not None else None, delta_color="off")
-            k[2].metric("Máximo", brl(r.preco_maximo))
-            k[3].metric("Mínimo", brl(r.preco_minimo))
-            k[4].metric("Anúncios", r.quantidade_anuncios)
-            k[5].metric("Preço de venda recomendado", brl(r.preco_recomendado), "2% abaixo da mediana", delta_color="off")
+            estilo.kpis([
+                ("Tabela FIPE", brl(r.valor_fipe), f"{r.marca} {r.modelo} {r.ano}"),
+                ("Mediana dos anúncios", brl(r.preco_mediano), (pct(r.gap_mediano_percentual) + " vs FIPE · ignora extremos") if r.gap_mediano_percentual is not None else "ignora extremos"),
+                ("Máximo", brl(r.preco_maximo)),
+                ("Mínimo", brl(r.preco_minimo)),
+                ("Anúncios", r.quantidade_anuncios, "mesmo modelo e ano"),
+                ("Preço de venda recomendado", brl(r.preco_recomendado), f"2% abaixo da mediana ({brl(r.preco_mediano)})", "reco"),
+            ])
 
-            st.markdown("#### Insights")
             ins = [
                 f"Há **{r.quantidade_anuncios}** anúncios de {r.modelo} {r.ano} e **{r.quantidade_modelo_todos_anos}** "
                 f"do mesmo modelo em todos os anos encontrados."
@@ -161,14 +162,22 @@ def render_compra() -> None:
                     f"**{brl(margem)}** ({pct(margem / pedido * 100)})."
                     + (f" Em relação à FIPE, o pedido está {pct((pedido - r.valor_fipe) / r.valor_fipe * 100)}." if r.valor_fipe else "")
                 )
-            for t in ins:
-                st.markdown(f"- {t}")
-
+            col_i, col_d = st.columns([1.3, 1])
+            col_i.markdown(estilo.card_lista("Insights", ins), unsafe_allow_html=True)
+            col_d.markdown(
+                estilo.card_barras("Distribuição de preços", estilo.histograma([a.preco for a in r.anuncios]), "Anúncios por faixa de preço."),
+                unsafe_allow_html=True,
+            )
             if r.anos_modelo:
-                st.markdown("#### Anúncios do modelo por ano")
-                st.bar_chart(pd.Series(r.anos_modelo, name="Anúncios"))
+                st.markdown(
+                    estilo.card_barras(
+                        "Anúncios do modelo por ano",
+                        [(str(ano), n, str(n)) for ano, n in r.anos_modelo.items()],
+                    ),
+                    unsafe_allow_html=True,
+                )
 
-            st.markdown("#### Anúncios encontrados")
+            st.markdown("<h3 style=\"font-size:14px;margin-top:14px\">Anúncios concorrentes</h3>", unsafe_allow_html=True)
             df = pd.DataFrame(
                 [
                     {"Portal": a.portal, "Preço": a.preco, "KM": a.km, "Gap vs. FIPE (%)": a.gap_percentual, "Link": a.url}
@@ -220,11 +229,17 @@ with aba_estoque:
             vis = vis[vis["categoria"].isin(cat)]
 
         desconto = (vis["preco"] - vis["anuncio"]).dropna()
-        m = st.columns(4)
-        m[0].metric("Carros", len(vis))
-        m[1].metric("Valor anunciado (soma)", brl(vis["preco_ref"].sum()))
-        m[2].metric("Desconto médio preço → anúncio", brl(desconto.mean() if len(desconto) else None))
-        m[3].metric("Modelos distintos", vis.groupby(["marca", "carro_busca", "ano_modelo"]).ngroups)
+        estilo.kpis([
+            ("Carros", len(vis), f"{int((vis['empresa'] == 'BENET').sum())} Benet · {int((vis['empresa'] == 'NEXT').sum())} Next"),
+            ("Valor anunciado (soma)", brl(vis["preco_ref"].sum())),
+            ("Desconto médio preço → anúncio", brl(desconto.mean() if len(desconto) else None)),
+            ("Modelos distintos", vis.groupby(["marca", "carro_busca", "ano_modelo"]).ngroups),
+        ])
+        por_marca = vis["marca"].value_counts()
+        st.markdown(
+            estilo.card_barras("Carros por marca", [(k, v, str(v)) for k, v in por_marca.items()]),
+            unsafe_allow_html=True,
+        )
 
         # ---- Comparação com o mercado (consome crédito do Apify) ----
         grupos = (
@@ -273,12 +288,18 @@ with aba_estoque:
         tabela = pd.DataFrame(linhas)
         if ref:
             a = tabela["Status"].value_counts()
-            s = st.columns(3)
-            s[0].metric("Acima do mercado", int(a.get("Acima do mercado", 0)), help="Anúncio > 5% acima da mediana")
-            s[1].metric("Alinhados", int(a.get("Alinhado", 0)))
-            s[2].metric("Abaixo do mercado", int(a.get("Abaixo do mercado", 0)), help="Anúncio > 5% abaixo da mediana: possível margem perdida")
+            estilo.kpis([
+                ("Acima do mercado", int(a.get("Acima do mercado", 0)), "anúncio > 5% da mediana", "bad"),
+                ("Alinhados", int(a.get("Alinhado", 0)), None, "ok"),
+                ("Abaixo do mercado", int(a.get("Abaixo do mercado", 0)), "possível margem perdida", "warn"),
+            ])
             tabela = tabela.sort_values("Dif. vs mediana (%)", ascending=False, na_position="last")
-        st.dataframe(
-            tabela, use_container_width=True, hide_index=True,
-            column_config={c: st.column_config.NumberColumn(c, format="R$ %d") for c in ["Preço", "Anúncio", "FIPE", "Mediana mercado", "Recomendado"]},
-        )
+        exibe = tabela.copy()
+        for c in ["Preço", "Anúncio", "FIPE", "Mediana mercado", "Recomendado"]:
+            exibe[c] = exibe[c].map(brl)
+        exibe["KM"] = exibe["KM"].map(lambda v: "–" if pd.isna(v) else f"{v:,.0f}".replace(",", "."))
+        exibe["Dif. vs mediana (%)"] = exibe["Dif. vs mediana (%)"].map(pct)
+        exibe["Anúncios"] = exibe["Anúncios"].map(lambda v: "–" if pd.isna(v) else f"{v:.0f}")
+        exibe["Cat."] = exibe["Cat."].replace("", "–")
+        estilizada = exibe.style.map(lambda v: estilo.COR_STATUS.get(v, ""), subset=["Status"])
+        st.dataframe(estilizada, use_container_width=True, hide_index=True)
